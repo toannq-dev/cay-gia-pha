@@ -61,6 +61,8 @@ type MemberRow = {
   spouse_death_year?: string | null;
   spouse_lunar_death?: string | null;
   custom_fields?: CustomField[] | null;
+  relation_type?: 'biological' | 'adopted' | 'step' | null;
+  spouse_status?: 'married' | 'divorced' | 'widowed' | null;
 };
 
 export type MemberData = {
@@ -78,6 +80,8 @@ export type MemberData = {
   spouseDeathYear?: string;
   spouseLunarDeath?: string;
   customFields?: CustomField[];
+  relationType?: 'biological' | 'adopted' | 'step';
+  spouseStatus?: 'married' | 'divorced' | 'widowed';
 };
 
 type MemorialItem = {
@@ -157,13 +161,41 @@ function MemberNode({ data }: { data: MemberData }) {
             {data.birthYear} - {data.deathYear ? data.deathYear : 'Hiện tại'}
           </p>
         </div>
+        {data.relationType === 'adopted' && (
+          <span className="mt-0.5 inline-block rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800">
+            Con nuôi
+          </span>
+        )}
+        {data.relationType === 'step' && (
+          <span className="mt-0.5 inline-block rounded bg-purple-100 px-1.5 py-0.5 text-[10px] font-medium text-purple-800">
+            Con riêng
+          </span>
+        )}
       </div>
 
       {data.spouseName && (
         <div className="mt-2.5 flex items-center gap-1.5 border-t border-slate-100 pt-2 text-xs text-slate-600">
-          <Heart size={12} className="shrink-0 text-rose-500" />
-          <span className="truncate font-medium text-slate-700">{data.spouseName}</span>
-          {data.spouseBirthYear && (
+          <Heart
+            size={12}
+            className={`shrink-0 ${
+              data.spouseStatus === 'divorced' ? 'text-slate-400' : 'text-rose-500'
+            }`}
+          />
+          <span
+            className={`truncate font-medium ${
+              data.spouseStatus === 'divorced'
+                ? 'text-slate-400 line-through'
+                : 'text-slate-700'
+            }`}
+          >
+            {data.spouseName}
+          </span>
+          {data.spouseStatus === 'divorced' && (
+            <span className="shrink-0 rounded bg-slate-100 px-1 py-0.5 text-[10px] text-slate-500">
+              Đã ly dị
+            </span>
+          )}
+          {data.spouseStatus !== 'divorced' && data.spouseBirthYear && (
             <span className="shrink-0 text-slate-400">({data.spouseBirthYear})</span>
           )}
         </div>
@@ -597,12 +629,16 @@ function FamilyTreeContent() {
     spouseDeathYear: '',
     spouseLunarDeath: '',
     customFields: [] as CustomField[],
+    relationType: 'biological' as 'biological' | 'adopted' | 'step',
+    spouseStatus: 'married' as 'married' | 'divorced' | 'widowed',
   });
 
   // Modal tra cứu quan hệ & cách xưng hô giữa 2 thành viên
   const [showKinshipModal, setShowKinshipModal] = useState(false);
   const [personAId, setPersonAId] = useState('');
   const [personBId, setPersonBId] = useState('');
+
+  const [newRelationType, setNewRelationType] = useState<'biological' | 'adopted' | 'step'>('biological');
 
   const kinshipPeople = useMemo(() => buildKinshipPeople(nodes), [nodes]);
 
@@ -833,18 +869,35 @@ function FamilyTreeContent() {
         spouseDeathYear: row.spouse_death_year || undefined,
         spouseLunarDeath: row.spouse_lunar_death || undefined,
         customFields: Array.isArray(row.custom_fields) ? row.custom_fields : [],
+        relationType: row.relation_type || 'biological',
+        spouseStatus: row.spouse_status || 'married',
       },
     }));
 
     const loadedEdges: Edge[] = rows
       .filter((row) => row.parent_id)
-      .map((row) => ({
-        id: `e${row.parent_id}-${row.id}`,
-        source: row.parent_id!,
-        target: row.id,
-        type: 'smoothstep',
-        style: { stroke: '#64748b', strokeWidth: 2 },
-      }));
+      .map((row) => {
+        const isAdoptedOrStep =
+          row.relation_type === 'adopted' || row.relation_type === 'step';
+        return {
+          id: `e${row.parent_id}-${row.id}`,
+          source: row.parent_id!,
+          target: row.id,
+          type: 'smoothstep',
+          label:
+            row.relation_type === 'adopted'
+              ? 'Con nuôi'
+              : row.relation_type === 'step'
+              ? 'Con riêng'
+              : undefined,
+          style: {
+            stroke: isAdoptedOrStep ? '#f59e0b' : '#64748b',
+            strokeWidth: 2,
+            strokeDasharray: isAdoptedOrStep ? '5,5' : undefined,
+          },
+          labelStyle: { fontSize: 10, fill: '#b45309', fontWeight: 600 },
+        };
+      });
 
     if (loadedNodes.length > 0) {
       const layouted = getLayoutedElements(loadedNodes, loadedEdges);
@@ -882,6 +935,8 @@ function FamilyTreeContent() {
       spouseDeathYear: d.spouseDeathYear || '',
       spouseLunarDeath: d.spouseLunarDeath || '',
       customFields: d.customFields ? [...d.customFields] : [],
+      relationType: d.relationType || 'biological',
+      spouseStatus: d.spouseStatus || 'married',
     });
     setMode('edit');
   };
@@ -908,6 +963,8 @@ function FamilyTreeContent() {
         custom_fields: editForm.customFields.filter(
           (item) => item.label.trim() !== '' && item.value.trim() !== ''
         ),
+        relation_type: editForm.relationType,
+        spouse_status: editForm.spouseStatus,
       })
       .eq('id', selectedNode.id);
 
@@ -932,6 +989,7 @@ function FamilyTreeContent() {
       birth_year: newBirthYear || '?',
       location: newLocation || null,
       parent_id: selectedNode.id,
+      relation_type: newRelationType,
     });
 
     if (error) {
@@ -944,6 +1002,7 @@ function FamilyTreeContent() {
       await fetchTree();
     }
     setSaving(false);
+    setNewRelationType('biological');
   };
 
   const handleDeleteNode = async () => {
@@ -1394,36 +1453,97 @@ function FamilyTreeContent() {
 
           {mode === 'view' && (
             <>
+              <div className="mt-2 flex flex-wrap gap-1.5">
+                <span
+                  className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                    selectedNode.data.gender === 'male'
+                      ? 'bg-blue-50 text-blue-700'
+                      : 'bg-pink-50 text-pink-700'
+                  }`}
+                >
+                  {selectedNode.data.gender === 'male' ? 'Nam' : 'Nữ'}
+                </span>
+                {selectedNode.data.relationType === 'adopted' && (
+                  <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-800">
+                    Con nuôi
+                  </span>
+                )}
+                {selectedNode.data.relationType === 'step' && (
+                  <span className="rounded-full bg-purple-100 px-2 py-0.5 text-[11px] font-medium text-purple-800">
+                    Con riêng
+                  </span>
+                )}
+              </div>
+
               <div className="mt-4 space-y-2 border-t border-slate-100 pt-4 text-sm text-slate-600">
                 <div className="flex items-center gap-2">
-                  <Calendar size={16} className="text-slate-400" />
-                  <span>Năm sinh: {selectedNode.data.birthYear}</span>
+                  <Calendar size={16} className="shrink-0 text-slate-400" />
+                  <span>Năm sinh: {selectedNode.data.birthYear || 'Chưa rõ'}</span>
                 </div>
-                {selectedNode.data.deathYear && (
+
+                {(selectedNode.data.deathYear || selectedNode.data.lunarDeath) && (
                   <div className="flex items-center gap-2">
-                    <Calendar size={16} className="text-amber-500" />
+                    <Calendar size={16} className="shrink-0 text-amber-500" />
                     <span>
-                      Mất: {selectedNode.data.deathYear}{' '}
-                      {selectedNode.data.lunarDeath ? `(${selectedNode.data.lunarDeath})` : ''}
+                      Mất: {selectedNode.data.deathYear || '?'}
+                      {selectedNode.data.lunarDeath
+                        ? ` (Giỗ: ${selectedNode.data.lunarDeath})`
+                        : ''}
                     </span>
                   </div>
                 )}
+
                 {selectedNode.data.location && (
                   <div className="flex items-center gap-2">
-                    <MapPin size={16} className="text-slate-400" />
+                    <MapPin size={16} className="shrink-0 text-slate-400" />
                     <span>Nơi ở: {selectedNode.data.location}</span>
                   </div>
                 )}
 
+                {/* Thông tin Vợ / Chồng + Tình trạng hôn nhân */}
                 {selectedNode.data.spouseName && (
-                  <div className="mt-3 rounded-xl bg-rose-50/70 p-3 text-xs text-slate-700">
-                    <div className="flex items-center gap-1.5 font-semibold text-rose-700">
-                      <Heart size={13} />
-                      <span>
-                        {selectedNode.data.gender === 'male' ? 'Vợ' : 'Chồng'}:{' '}
-                        {selectedNode.data.spouseName}
-                      </span>
+                  <div
+                    className={`mt-3 rounded-xl p-3 text-xs text-slate-700 ${
+                      selectedNode.data.spouseStatus === 'divorced'
+                        ? 'bg-slate-100'
+                        : 'bg-rose-50/70'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div
+                        className={`flex items-center gap-1.5 font-semibold ${
+                          selectedNode.data.spouseStatus === 'divorced'
+                            ? 'text-slate-600'
+                            : 'text-rose-700'
+                        }`}
+                      >
+                        <Heart size={13} className="shrink-0" />
+                        <span>
+                          {selectedNode.data.gender === 'male' ? 'Vợ' : 'Chồng'}:{' '}
+                          <span
+                            className={
+                              selectedNode.data.spouseStatus === 'divorced'
+                                ? 'line-through'
+                                : ''
+                            }
+                          >
+                            {selectedNode.data.spouseName}
+                          </span>
+                        </span>
+                      </div>
+
+                      {selectedNode.data.spouseStatus === 'divorced' && (
+                        <span className="shrink-0 rounded bg-slate-200 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
+                          Đã ly dị
+                        </span>
+                      )}
+                      {selectedNode.data.spouseStatus === 'widowed' && (
+                        <span className="shrink-0 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800">
+                          Đã mất / Góa
+                        </span>
+                      )}
                     </div>
+
                     <p className="mt-1 text-slate-600">
                       Sinh: {selectedNode.data.spouseBirthYear || '?'}
                       {selectedNode.data.spouseDeathYear
@@ -1438,17 +1558,19 @@ function FamilyTreeContent() {
                   </div>
                 )}
 
-                {selectedNode.data.customFields && selectedNode.data.customFields.length > 0 && (
-                      <div className="mt-3 space-y-1.5 border-t border-slate-100 pt-3 text-xs">
-                        <p className="font-semibold text-slate-700">Thông tin thêm</p>
-                        {selectedNode.data.customFields.map((field, idx) => (
-                          <div key={idx} className="flex justify-between gap-2 text-slate-600">
-                            <span className="font-medium text-slate-500">{field.label}:</span>
-                            <span className="text-right text-slate-800">{field.value}</span>
-                          </div>
-                        ))}
-                      </div>
-                    )}
+                {/* Thông tin tùy chỉnh (customFields) */}
+                {selectedNode.data.customFields &&
+                  selectedNode.data.customFields.length > 0 && (
+                    <div className="mt-3 space-y-1.5 border-t border-slate-100 pt-3 text-xs">
+                      <p className="font-semibold text-slate-700">Thông tin thêm</p>
+                      {selectedNode.data.customFields.map((field, idx) => (
+                        <div key={idx} className="flex justify-between gap-2 text-slate-600">
+                          <span className="font-medium text-slate-500">{field.label}:</span>
+                          <span className="text-right text-slate-800">{field.value}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
               </div>
 
               <div className="mt-5 flex gap-2">
@@ -1523,6 +1645,17 @@ function FamilyTreeContent() {
                 onChange={(e) => setNewLocation(e.target.value)}
                 className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm text-slate-800 focus:border-blue-500 focus:outline-none"
               />
+              {/* <select
+                value={newRelationType}
+                onChange={(e) =>
+                  setNewRelationType(e.target.value as 'biological' | 'adopted' | 'step')
+                }
+                className="w-full rounded-lg border border-slate-300 px-2 py-1.5 text-sm text-slate-800 focus:border-blue-500 focus:outline-none"
+              >
+                <option value="biological">Quan hệ: Con ruột</option>
+                <option value="adopted">Quan hệ: Con nuôi</option>
+                <option value="step">Quan hệ: Con riêng</option>
+              </select> */}
               <div className="flex gap-2">
                 <button
                   type="button"
@@ -1602,6 +1735,21 @@ function FamilyTreeContent() {
                 onChange={(e) => setEditForm({ ...editForm, location: e.target.value })}
                 className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm text-slate-800 focus:border-blue-500 focus:outline-none"
               />
+
+              {/* <select
+                value={editForm.spouseStatus}
+                onChange={(e) =>
+                  setEditForm({
+                    ...editForm,
+                    spouseStatus: e.target.value as 'married' | 'divorced' | 'widowed',
+                  })
+                }
+                className="w-full rounded-lg border border-slate-300 px-2 py-1.5 text-sm text-slate-800 focus:border-rose-400 focus:outline-none"
+              >
+                <option value="married">Tình trạng: Đang chung sống</option>
+                <option value="divorced">Tình trạng: Đã ly dị</option>
+                <option value="widowed">Tình trạng: Đã mất / Góa</option>
+              </select> */}
 
               <p className="pt-2 text-xs font-semibold text-rose-700">
                 Thông tin {editForm.gender === 'male' ? 'Vợ' : 'Chồng'}
