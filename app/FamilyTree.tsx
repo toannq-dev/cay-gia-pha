@@ -177,12 +177,15 @@ function MemberNode({ data }: { data: MemberData }) {
 const nodeTypes = { member: MemberNode };
 
 type KinshipResult = {
+  ancestorId: string;
   ancestorName: string;
   distA: number;
   distB: number;
   aCallsB: string;
   bCallsA: string;
   summary: string;
+  pathNodeIds: string[];
+  pathEdgeIds: string[];
 };
 
 type KinshipPerson = {
@@ -273,6 +276,11 @@ function getKinshipRelation(
   }
 
   if (!lca) return null;
+
+  const pathA = getPathUpToAncestor(nodeA, lca.id, nodeMap);
+  const pathB = getPathUpToAncestor(nodeB, lca.id, nodeMap);
+  const pathNodeIds = Array.from(new Set([...pathA.pathNodes, ...pathB.pathNodes]));
+  const pathEdgeIds = Array.from(new Set([...pathA.pathEdges, ...pathB.pathEdges]));
 
   // Hàm phụ lấy cặp xưng hô từ góc nhìn: "younger" (vai dưới) gọi "senior" (vai trên)
   const pairLabel = (
@@ -411,6 +419,9 @@ function getKinshipRelation(
       aCallsB: res.seniorCallsJunior,
       bCallsA: res.juniorCallsSenior,
       summary: res.summary,
+      ancestorId: lca.id, 
+      pathNodeIds, 
+      pathEdgeIds
     };
   } else {
     // B vai trên A
@@ -422,6 +433,9 @@ function getKinshipRelation(
       aCallsB: res.juniorCallsSenior,
       bCallsA: res.seniorCallsJunior,
       summary: res.summary,
+      ancestorId: lca.id, 
+      pathNodeIds, 
+      pathEdgeIds
     };
   }
 }
@@ -519,6 +533,26 @@ function getExtendedKinship(
   };
 }
 
+function getPathUpToAncestor(
+  startNode: Node<MemberData>,
+  lcaId: string,
+  nodeMap: Map<string, Node<MemberData>>
+) {
+  const pathNodes: string[] = [];
+  const pathEdges: string[] = [];
+  let curr: Node<MemberData> | undefined = startNode;
+
+  while (curr) {
+    pathNodes.push(curr.id);
+    if (curr.id === lcaId) break;
+    const parentId = curr.data.parentId;
+    if (!parentId) break;
+    pathEdges.push(`e${parentId}-${curr.id}`);
+    curr = nodeMap.get(parentId);
+  }
+  return { pathNodes, pathEdges };
+}
+
 function FamilyTreeContent() {
   const [nodes, setNodes, onNodesChange] = useNodesState<Node<MemberData>>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
@@ -538,7 +572,7 @@ function FamilyTreeContent() {
   const [passwordInput, setPasswordInput] = useState('');
   const [loginError, setLoginError] = useState('');
 
-  const { setCenter, getNodes } = useReactFlow();
+  const { setCenter, getNodes, fitView } = useReactFlow(); // bổ sung fitView
 
   const [mode, setMode] = useState<'view' | 'add' | 'edit'>('view');
 
@@ -575,6 +609,52 @@ function FamilyTreeContent() {
     if (!pA || !pB) return null;
     return getExtendedKinship(pA, pB, nodes);
   }, [personAId, personBId, kinshipPeople, nodes]);
+
+  // State lưu đường dẫn đang được tô sáng trên sơ đồ
+  const [highlightIds, setHighlightIds] = useState<{
+    nodes: string[];
+    edges: string[];
+    ancestorId: string;
+  } | null>(null);
+
+  // Tự động gắn cờ highlight & làm mờ các nhánh khác khi đang tra cứu
+  const displayNodes = useMemo(() => {
+    if (!highlightIds) return nodes;
+    const activeSet = new Set(highlightIds.nodes);
+    return nodes.map((n) => ({
+      ...n,
+      style: {
+        ...n.style,
+        opacity: activeSet.has(n.id) ? 1 : 0.25,
+        transition: 'opacity 0.3s ease',
+        boxShadow:
+          n.id === highlightIds.ancestorId
+            ? '0 0 0 4px rgba(245, 158, 11, 0.7)'
+            : activeSet.has(n.id)
+            ? '0 0 0 3px rgba(59, 130, 246, 0.6)'
+            : undefined,
+        borderRadius: '12px',
+      },
+    }));
+  }, [nodes, highlightIds]);
+
+  const displayEdges = useMemo(() => {
+    if (!highlightIds) return edges;
+    const activeSet = new Set(highlightIds.edges);
+    return edges.map((e) => {
+      const isHighlighted = activeSet.has(e.id);
+      return {
+        ...e,
+        animated: isHighlighted,
+        style: {
+          ...e.style,
+          stroke: isHighlighted ? '#f59e0b' : '#cbd5e1',
+          strokeWidth: isHighlighted ? 4 : 1.5,
+          opacity: isHighlighted ? 1 : 0.3,
+        },
+      };
+    });
+  }, [edges, highlightIds]);
 
   // Giữ trạng thái Admin khi tải lại trang trong cùng tab trình duyệt
   useEffect(() => {
@@ -1173,6 +1253,27 @@ function FamilyTreeContent() {
                         <p className="mt-0.5 font-bold text-slate-800">{kinshipResult.bCallsA}</p>
                       </div>
                     </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setHighlightIds({
+                          nodes: kinshipResult.pathNodeIds,
+                          edges: kinshipResult.pathEdgeIds,
+                          ancestorId: kinshipResult.ancestorId,
+                        });
+                        setShowKinshipModal(false);
+                        setTimeout(() => {
+                          fitView({
+                            nodes: kinshipResult.pathNodeIds.map((id) => ({ id })),
+                            padding: 0.3,
+                            duration: 800,
+                          });
+                        }, 150);
+                      }}
+                      className="mt-3 w-full rounded-lg bg-amber-500 py-2 text-xs font-semibold text-white shadow-xs hover:bg-amber-600"
+                    >
+                      Tô sáng đường nối trên sơ đồ
+                    </button>
                   </div>
                 ) : (
                   <p className="text-center text-slate-600">
@@ -1182,6 +1283,18 @@ function FamilyTreeContent() {
               </div>
             )}
           </div>
+        </div>
+      )}
+
+      {highlightIds && (
+        <div className="absolute bottom-6 left-1/2 z-30 flex -translate-x-1/2 items-center gap-2 rounded-full border border-amber-300 bg-amber-50 px-4 py-2 text-xs font-medium text-amber-900 shadow-lg">
+          <span>Đang tô sáng đường nối về tổ tiên chung</span>
+          <button
+            onClick={() => setHighlightIds(null)}
+            className="rounded-full bg-amber-200 px-2.5 py-0.5 font-semibold text-amber-950 hover:bg-amber-300"
+          >
+            Tắt
+          </button>
         </div>
       )}
 
@@ -1236,8 +1349,8 @@ function FamilyTreeContent() {
       )}
 
       <ReactFlow
-        nodes={nodes}
-        edges={edges}
+        nodes={displayNodes}
+        edges={displayEdges}
         onNodesChange={onNodesChange}
         onEdgesChange={onEdgesChange}
         onNodeClick={onNodeClick}
