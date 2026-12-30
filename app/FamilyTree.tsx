@@ -33,9 +33,16 @@ import {
   Search,
   Download,
   ScrollText,
+  Lock,
+  Unlock,
+  Users
 } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 
+type CustomField = {
+  label: string;
+  value: string;
+};
 
 // Kiểu dữ liệu khớp với bảng `members` trên Supabase
 type MemberRow = {
@@ -53,6 +60,7 @@ type MemberRow = {
   spouse_birth_year?: string | null;
   spouse_death_year?: string | null;
   spouse_lunar_death?: string | null;
+  custom_fields?: CustomField[] | null;
 };
 
 export type MemberData = {
@@ -69,6 +77,7 @@ export type MemberData = {
   spouseBirthYear?: string;
   spouseDeathYear?: string;
   spouseLunarDeath?: string;
+  customFields?: CustomField[];
 };
 
 type MemorialItem = {
@@ -167,6 +176,349 @@ function MemberNode({ data }: { data: MemberData }) {
 
 const nodeTypes = { member: MemberNode };
 
+type KinshipResult = {
+  ancestorName: string;
+  distA: number;
+  distB: number;
+  aCallsB: string;
+  bCallsA: string;
+  summary: string;
+};
+
+type KinshipPerson = {
+  id: string;        // VD: "uuid" (thành viên chính) hoặc "uuid::spouse" (vợ/chồng)
+  node: Node<MemberData>;
+  name: string;
+  gender: 'male' | 'female';
+  isSpouse: boolean;
+  label: string;     // Nhãn hiển thị trong danh sách chọn
+};
+
+// So sánh ai vai trên / lớn tuổi hơn giữa 2 người cùng nhánh hoặc cùng đời
+function isOlderOrSenior(a: Node<MemberData>, b: Node<MemberData>): boolean {
+  const yearA = parseInt(a.data.birthYear, 10);
+  const yearB = parseInt(b.data.birthYear, 10);
+  if (!isNaN(yearA) && !isNaN(yearB) && yearA !== yearB) {
+    return yearA < yearB;
+  }
+  return a.data.generation < b.data.generation;
+}
+
+// Hàm dựng danh sách tất cả các nhân vật có thể tra cứu (cả dâu/rể)
+function buildKinshipPeople(nodes: Node<MemberData>[]): KinshipPerson[] {
+  const list: KinshipPerson[] = [];
+  nodes.forEach((node) => {
+    const d = node.data;
+    list.push({
+      id: node.id,
+      node,
+      name: d.fullName,
+      gender: d.gender,
+      isSpouse: false,
+      label: `${d.fullName} (Đời ${d.generation})`,
+    });
+
+    if (d.spouseName) {
+      const spouseGender: 'male' | 'female' = d.gender === 'male' ? 'female' : 'male';
+      const roleText = spouseGender === 'female' ? 'Vợ' : 'Chồng';
+      list.push({
+        id: `${node.id}::spouse`,
+        node,
+        name: d.spouseName,
+        gender: spouseGender,
+        isSpouse: true,
+        label: `${d.spouseName} (${roleText} của ${d.fullName} - Đời ${d.generation})`,
+      });
+    }
+  });
+  return list;
+}
+
+// Tìm tổ tiên chung gần nhất (LCA) và suy ra cách xưng hô 2 chiều
+function getKinshipRelation(
+  nodeA: Node<MemberData>,
+  nodeB: Node<MemberData>,
+  allNodes: Node<MemberData>[]
+): KinshipResult | null {
+  if (nodeA.id === nodeB.id) return null;
+
+  const nodeMap = new Map(allNodes.map((n) => [n.id, n]));
+
+  // Lưu đường dẫn tổ tiên của A: id -> khoảng cách (số đời ngược lên)
+  const ancestorsA = new Map<string, number>();
+  let curr: Node<MemberData> | undefined = nodeA;
+  let dist = 0;
+  while (curr) {
+    ancestorsA.set(curr.id, dist);
+    if (!curr.data.parentId) break;
+    curr = nodeMap.get(curr.data.parentId);
+    dist++;
+  }
+
+  // Duyệt ngược từ B để tìm điểm giao đầu tiên với A
+  curr = nodeB;
+  let distB = 0;
+  let lca: Node<MemberData> | undefined;
+  let distA = -1;
+
+  while (curr) {
+    if (ancestorsA.has(curr.id)) {
+      lca = curr;
+      distA = ancestorsA.get(curr.id)!;
+      break;
+    }
+    if (!curr.data.parentId) break;
+    curr = nodeMap.get(curr.data.parentId);
+    distB++;
+  }
+
+  if (!lca) return null;
+
+  // Hàm phụ lấy cặp xưng hô từ góc nhìn: "younger" (vai dưới) gọi "senior" (vai trên)
+  const pairLabel = (
+    dSenior: number,
+    dJunior: number,
+    seniorNode: Node<MemberData>,
+    juniorNode: Node<MemberData>,
+    branchSenior?: Node<MemberData>,
+    branchJunior?: Node<MemberData>
+  ): { juniorCallsSenior: string; seniorCallsJunior: string; summary: string } => {
+    const diff = dJunior - dSenior;
+    const isSeniorMale = seniorNode.data.gender === 'male';
+
+    // 1. Trực hệ (cùng 1 đường thẳng tổ tiên - con cháu)
+    if (dSenior === 0) {
+      if (diff === 1) {
+        return {
+          juniorCallsSenior: isSeniorMale ? 'Bố / Ba' : 'Mẹ / Má',
+          seniorCallsJunior: 'Con',
+          summary: 'Quan hệ trực hệ (Bố/Mẹ - Con)',
+        };
+      }
+      if (diff === 2) {
+        return {
+          juniorCallsSenior: isSeniorMale ? 'Ông nội' : 'Bà nội',
+          seniorCallsJunior: 'Cháu',
+          summary: 'Quan hệ trực hệ (Ông/Bà - Cháu)',
+        };
+      }
+      if (diff === 3) {
+        return {
+          juniorCallsSenior: isSeniorMale ? 'Cụ ông' : 'Cụ bà',
+          seniorCallsJunior: 'Chắt',
+          summary: 'Quan hệ trực hệ (Cụ - Chắt)',
+        };
+      }
+      return {
+        juniorCallsSenior: isSeniorMale ? 'Kỵ / Tổ ông' : 'Kỵ / Tổ bà',
+        seniorCallsJunior: 'Chút / Hậu duệ',
+        summary: `Cách nhau ${diff} đời trực hệ`,
+      };
+    }
+
+    // 2. Ngang đời (cùng khoảng cách tới tổ tiên chung)
+    if (diff === 0) {
+      const seniorIsOlder = isOlderOrSenior(seniorNode, juniorNode);
+      const isRuot = dSenior === 1;
+      const suffix = isRuot ? 'ruột' : `họ (cùng tổ ${dSenior} đời)`;
+
+      if (seniorIsOlder) {
+        return {
+          juniorCallsSenior: seniorNode.data.gender === 'male' ? 'Anh' : 'Chị',
+          seniorCallsJunior: 'Em',
+          summary: `Anh/Chị - Em ${suffix}`,
+        };
+      }
+      return {
+        juniorCallsSenior: 'Em',
+        seniorCallsJunior: juniorNode.data.gender === 'male' ? 'Anh' : 'Chị',
+        summary: `Anh/Chị - Em ${suffix}`,
+      };
+    }
+
+    // 3. Lệch 1 đời (Bác/Chú/Cô - Cháu)
+    if (diff === 1) {
+      const branchOlder =
+        branchSenior && branchJunior ? isOlderOrSenior(branchSenior, branchJunior) : false;
+
+      if (dSenior === 1) {
+        // Anh chị em ruột của bố/mẹ
+        if (isSeniorMale) {
+          return {
+            juniorCallsSenior: branchOlder ? 'Bác (trai)' : 'Chú',
+            seniorCallsJunior: 'Cháu',
+            summary: branchOlder ? 'Bác - Cháu ruột' : 'Chú - Cháu ruột',
+          };
+        }
+        return {
+          juniorCallsSenior: branchOlder ? 'Bác (gái)' : 'Cô',
+          seniorCallsJunior: 'Cháu',
+          summary: branchOlder ? 'Bác - Cháu ruột' : 'Cô - Cháu ruột',
+        };
+      }
+
+      // Bác/chú/cô họ
+      if (isSeniorMale) {
+        return {
+          juniorCallsSenior: branchOlder ? 'Bác họ' : 'Chú họ',
+          seniorCallsJunior: 'Cháu họ',
+          summary: 'Chú/Bác họ - Cháu họ',
+        };
+      }
+      return {
+        juniorCallsSenior: branchOlder ? 'Bác gái họ' : 'Cô họ',
+        seniorCallsJunior: 'Cháu họ',
+        summary: 'Cô/Bác họ - Cháu họ',
+      };
+    }
+
+    // 4. Lệch 2 đời (Ông chú/Bà cô - Cháu)
+    if (diff === 2) {
+      return {
+        juniorCallsSenior: isSeniorMale ? 'Ông (chú/bác)' : 'Bà (cô/bác)',
+        seniorCallsJunior: 'Cháu',
+        summary: 'Vai trên cách 2 đời (Ông/Bà họ - Cháu)',
+      };
+    }
+
+    // 5. Lệch 3 đời trở lên
+    return {
+      juniorCallsSenior: isSeniorMale ? 'Cụ ông (họ)' : 'Cụ bà (họ)',
+      seniorCallsJunior: 'Chắt',
+      summary: `Lệch ${diff} đời trong họ`,
+    };
+  };
+
+  // Tìm tổ tiên ở ngay dưới LCA (nhánh con của LCA) để so thứ bậc bác/chú
+  const getBranchUnderLca = (node: Node<MemberData>, targetLcaId: string) => {
+    let currNode: Node<MemberData> | undefined = node;
+    while (currNode && currNode.data.parentId && currNode.data.parentId !== targetLcaId) {
+      currNode = nodeMap.get(currNode.data.parentId);
+    }
+    return currNode;
+  };
+
+  const branchA = distA > 0 ? getBranchUnderLca(nodeA, lca.id) : undefined;
+  const branchB = distB > 0 ? getBranchUnderLca(nodeB, lca.id) : undefined;
+
+  if (distA <= distB) {
+    // A vai trên (hoặc ngang đời với B)
+    const res = pairLabel(distA, distB, nodeA, nodeB, branchA, branchB);
+    return {
+      ancestorName: lca.data.fullName,
+      distA,
+      distB,
+      aCallsB: res.seniorCallsJunior,
+      bCallsA: res.juniorCallsSenior,
+      summary: res.summary,
+    };
+  } else {
+    // B vai trên A
+    const res = pairLabel(distB, distA, nodeB, nodeA, branchB, branchA);
+    return {
+      ancestorName: lca.data.fullName,
+      distA,
+      distB,
+      aCallsB: res.juniorCallsSenior,
+      bCallsA: res.seniorCallsJunior,
+      summary: res.summary,
+    };
+  }
+}
+
+// Chuyển đổi cách gọi khi "caller" gọi "target" (phân biệt rõ bên chồng / bên vợ)
+function adaptTitleForSpouse(
+  baseTitle: string,
+  targetIsSpouse: boolean,
+  targetGender: 'male' | 'female',
+  callerIsSpouse: boolean,
+  callerGender: 'male' | 'female'
+): string {
+  // 1. Trường hợp caller là dâu/rể, gọi người trong họ (bên chồng hoặc bên vợ)
+  if (!targetIsSpouse && callerIsSpouse) {
+    // caller là nữ => con dâu => bên chồng; caller là nam => con rể => bên vợ
+    const side = callerGender === 'female' ? 'chồng' : 'vợ';
+
+    if (baseTitle === 'Bố / Ba') return `Bố ${side}`;
+    if (baseTitle === 'Mẹ / Má') return `Mẹ ${side}`;
+    if (baseTitle === 'Ông nội') return `Ông ${side}`;
+    if (baseTitle === 'Bà nội') return `Bà ${side}`;
+    if (baseTitle === 'Cụ ông') return `Cụ ông (${side})`;
+    if (baseTitle === 'Cụ bà') return `Cụ bà (${side})`;
+    return baseTitle;
+  }
+
+  // 2. Trường hợp target là dâu/rể (người ngoài lấy vào họ)
+  if (targetIsSpouse) {
+    const isFemale = targetGender === 'female';
+    if (baseTitle === 'Con') return isFemale ? 'Con dâu' : 'Con rể';
+    if (baseTitle === 'Cháu') return isFemale ? 'Cháu dâu' : 'Cháu rể';
+    if (baseTitle === 'Cháu họ') return isFemale ? 'Cháu dâu (họ)' : 'Cháu rể (họ)';
+    if (baseTitle === 'Chắt') return isFemale ? 'Chắt dâu' : 'Chắt rể';
+    if (baseTitle === 'Anh') return 'Anh rể';
+    if (baseTitle === 'Chị') return 'Chị dâu';
+    if (baseTitle === 'Em') return isFemale ? 'Em dâu' : 'Em rể';
+    if (baseTitle === 'Bác (trai)' || baseTitle === 'Bác họ') return 'Bác trai (dượng/rể)';
+    if (baseTitle === 'Bác (gái)' || baseTitle === 'Bác gái họ') return 'Bác gái (dâu)';
+    if (baseTitle === 'Chú' || baseTitle === 'Chú họ') return isFemale ? 'Thím' : 'Chú';
+    if (baseTitle === 'Cô' || baseTitle === 'Cô họ') return isFemale ? 'Cô' : 'Chú / Dượng';
+  }
+
+  return baseTitle;
+}
+
+// Hàm mở rộng nhận vào 2 đối tượng KinshipPerson (hỗ trợ cả dâu/rể)
+function getExtendedKinship(
+  personA: KinshipPerson,
+  personB: KinshipPerson,
+  allNodes: Node<MemberData>[]
+): KinshipResult | null {
+  // Trường hợp 1: Hai vợ chồng của cùng 1 thẻ thành viên
+  if (personA.node.id === personB.node.id && personA.isSpouse !== personB.isSpouse) {
+    return {
+      ancestorName: personA.node.data.fullName,
+      distA: 0,
+      distB: 0,
+      aCallsB: personB.gender === 'male' ? 'Chồng / Anh' : 'Vợ / Em',
+      bCallsA: personA.gender === 'male' ? 'Chồng / Anh' : 'Vợ / Em',
+      summary: 'Quan hệ Vợ - Chồng',
+    };
+  }
+
+  // Tính quan hệ gốc theo 2 node chính trên cây
+  const base = getKinshipRelation(personA.node, personB.node, allNodes);
+  if (!base) return null;
+
+  // Tinh chỉnh lại cách gọi khi có dâu/rể
+  const aCallsB = adaptTitleForSpouse(
+    base.aCallsB,
+    personB.isSpouse,
+    personB.gender,
+    personA.isSpouse,
+    personA.gender // <--- thêm giới tính của A (người gọi)
+  );
+  const bCallsA = adaptTitleForSpouse(
+    base.bCallsA,
+    personA.isSpouse,
+    personA.gender,
+    personB.isSpouse,
+    personB.gender // <--- thêm giới tính của B (người gọi)
+  );
+
+  // Ghi chú rõ nếu có người là dâu/rể
+  let summary = base.summary;
+  if (personA.isSpouse || personB.isSpouse) {
+    summary = `${base.summary} (tính theo vai vế vợ/chồng)`;
+  }
+
+  return {
+    ...base,
+    aCallsB,
+    bCallsA,
+    summary,
+  };
+}
+
 function FamilyTreeContent() {
   const [nodes, setNodes, onNodesChange] = useNodesState<Node<MemberData>>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
@@ -179,6 +531,12 @@ function FamilyTreeContent() {
   const [searchQuery, setSearchQuery] = useState('');
   const [showSuggestions, setShowSuggestions] = useState(false);
   const [showMemorialModal, setShowMemorialModal] = useState(false);
+
+  // Quyền Admin (mặc định là false - chỉ xem)
+  const [isAdmin, setIsAdmin] = useState(false);
+  const [showLoginModal, setShowLoginModal] = useState(false);
+  const [passwordInput, setPasswordInput] = useState('');
+  const [loginError, setLoginError] = useState('');
 
   const { setCenter, getNodes } = useReactFlow();
 
@@ -201,7 +559,49 @@ function FamilyTreeContent() {
     spouseBirthYear: '',
     spouseDeathYear: '',
     spouseLunarDeath: '',
+    customFields: [] as CustomField[],
   });
+
+  // Modal tra cứu quan hệ & cách xưng hô giữa 2 thành viên
+  const [showKinshipModal, setShowKinshipModal] = useState(false);
+  const [personAId, setPersonAId] = useState('');
+  const [personBId, setPersonBId] = useState('');
+
+  const kinshipPeople = useMemo(() => buildKinshipPeople(nodes), [nodes]);
+
+  const kinshipResult = useMemo(() => {
+    const pA = kinshipPeople.find((p) => p.id === personAId);
+    const pB = kinshipPeople.find((p) => p.id === personBId);
+    if (!pA || !pB) return null;
+    return getExtendedKinship(pA, pB, nodes);
+  }, [personAId, personBId, kinshipPeople, nodes]);
+
+  // Giữ trạng thái Admin khi tải lại trang trong cùng tab trình duyệt
+  useEffect(() => {
+    if (sessionStorage.getItem('gia_pha_admin') === 'true') {
+      setIsAdmin(true);
+    }
+  }, []);
+
+  const handleAdminLogin = (e: React.FormEvent) => {
+    e.preventDefault();
+    const adminPassword = process.env.NEXT_PUBLIC_ADMIN_PASSWORD || 'admin123';
+    if (passwordInput === adminPassword) {
+      setIsAdmin(true);
+      sessionStorage.setItem('gia_pha_admin', 'true');
+      setShowLoginModal(false);
+      setPasswordInput('');
+      setLoginError('');
+    } else {
+      setLoginError('Mật khẩu chưa đúng, vui lòng thử lại.');
+    }
+  };
+
+  const handleAdminLogout = () => {
+    setIsAdmin(false);
+    sessionStorage.removeItem('gia_pha_admin');
+    setMode('view');
+  };
 
   const selectedNode = nodes.find((n) => n.id === selectedId) || null;
 
@@ -349,6 +749,7 @@ function FamilyTreeContent() {
         spouseBirthYear: row.spouse_birth_year || undefined,
         spouseDeathYear: row.spouse_death_year || undefined,
         spouseLunarDeath: row.spouse_lunar_death || undefined,
+        customFields: Array.isArray(row.custom_fields) ? row.custom_fields : [],
       },
     }));
 
@@ -397,6 +798,7 @@ function FamilyTreeContent() {
       spouseBirthYear: d.spouseBirthYear || '',
       spouseDeathYear: d.spouseDeathYear || '',
       spouseLunarDeath: d.spouseLunarDeath || '',
+      customFields: d.customFields ? [...d.customFields] : [],
     });
     setMode('edit');
   };
@@ -420,6 +822,9 @@ function FamilyTreeContent() {
         spouse_birth_year: editForm.spouseBirthYear || null,
         spouse_death_year: editForm.spouseDeathYear || null,
         spouse_lunar_death: editForm.spouseLunarDeath || null,
+        custom_fields: editForm.customFields.filter(
+          (item) => item.label.trim() !== '' && item.value.trim() !== ''
+        ),
       })
       .eq('id', selectedNode.id);
 
@@ -480,18 +885,85 @@ function FamilyTreeContent() {
   return (
     <div className="relative h-screen w-full bg-slate-50">
       {/* Thanh công cụ góc trên bên trái */}
-      <div className="absolute top-4 left-4 z-20 flex flex-wrap items-center gap-2.5">
-        <div className="rounded-xl bg-white/95 px-4 py-2 shadow-sm backdrop-blur">
-          <h1 className="text-base font-bold text-slate-800">Cây Gia Phả Họ Nguyễn</h1>
-          <p className="text-xs text-slate-500">
-            {loading ? 'Đang tải...' : `${nodes.length} thành viên`}
-          </p>
-        </div>
+      <div className="absolute top-3 right-3 left-3 z-20 flex flex-col gap-2 md:top-4 md:right-auto md:left-4 md:flex-row md:flex-wrap md:items-center md:gap-2.5">
+        {/* Hàng 1: Tiêu đề + các nút icon nhanh trên mobile */}
+        <div className="flex items-center justify-between gap-2 md:justify-start">
+          <div className="rounded-xl bg-white/95 px-3 py-1.5 shadow-sm backdrop-blur md:px-4 md:py-2">
+            <h1 className="text-sm font-bold text-slate-800 md:text-base">
+              Cây Gia Phả Họ Nguyễn
+            </h1>
+            <p className="text-[11px] text-slate-500 md:text-xs">
+              {loading ? 'Đang tải...' : `${nodes.length} thành viên`}
+            </p>
+          </div>
 
-        {/* Ô tìm kiếm nhanh */}
-        <div className="relative">
+          {/* Nhóm nút thao tác nhanh (chỉ hiện chữ từ màn hình md trở lên) */}
+          <div className="flex items-center gap-1.5 md:order-3 md:gap-2">
+            <button
+              onClick={() => setShowMemorialModal(true)}
+              className="flex items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-2.5 py-2 text-sm font-medium text-amber-800 shadow-sm hover:bg-amber-100 md:px-3.5 md:py-2.5"
+              title="Danh sách ngày giỗ âm lịch"
+            >
+              <ScrollText size={16} />
+              <span className="text-xs font-semibold md:text-sm md:font-medium">
+                <span className="hidden md:inline">Ngày giỗ </span>({memorialList.length})
+              </span>
+            </button>
+
+            <button
+              onClick={() => setShowKinshipModal(true)}
+              className="flex items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-2.5 py-2 text-sm font-medium text-blue-700 shadow-sm hover:bg-blue-100 md:px-3.5 md:py-2.5"
+              title="Tra cứu vai vế & cách xưng hô giữa 2 người"
+            >
+              <Users size={16} />
+              <span className="hidden md:inline">Xưng hô</span>
+            </button>
+
+            <button
+              onClick={handleExportPng}
+              disabled={exporting || nodes.length === 0}
+              className="flex items-center gap-1.5 rounded-xl bg-slate-800 px-2.5 py-2 text-sm font-medium text-white shadow-sm hover:bg-slate-900 disabled:opacity-50 md:px-3.5 md:py-2.5"
+              title="Xuất ảnh PNG"
+            >
+              {exporting ? (
+                <Loader2 size={16} className="animate-spin" />
+              ) : (
+                <Download size={16} />
+              )}
+              <span className="hidden md:inline">
+                {exporting ? 'Đang xuất...' : 'Xuất ảnh PNG'}
+              </span>
+            </button>
+
+            {isAdmin ? (
+              <button
+                onClick={handleAdminLogout}
+                className="flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 px-2.5 py-2 text-sm font-medium text-emerald-800 shadow-sm hover:bg-emerald-100 md:px-3.5 md:py-2.5"
+                title="Bấm để khóa chế độ chỉnh sửa"
+              >
+                <Unlock size={16} />
+                <span className="hidden md:inline">Admin</span>
+              </button>
+            ) : (
+              <button
+                onClick={() => {
+                  setLoginError('');
+                  setPasswordInput('');
+                  setShowLoginModal(true);
+                }}
+                className="flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white/95 px-2.5 py-2 text-sm font-medium text-slate-700 shadow-sm hover:bg-slate-100 md:px-3.5 md:py-2.5"
+                title="Mở khóa Quản trị"
+              >
+                <Lock size={16} />
+                <span className="hidden md:inline">Quản trị</span>
+              </button>
+            )}
+          </div>
+        </div>
+        {/* Hàng 2 trên mobile: Ô tìm kiếm trải rộng dễ gõ */}
+        <div className="relative md:order-2">
           <div className="flex items-center rounded-xl border border-slate-200 bg-white/95 px-3 py-2 shadow-sm backdrop-blur focus-within:border-blue-500">
-            <Search size={16} className="mr-2 text-slate-400" />
+            <Search size={16} className="mr-2 shrink-0 text-slate-400" />
             <input
               type="text"
               placeholder="Tìm tên thành viên / vợ chồng..."
@@ -501,7 +973,7 @@ function FamilyTreeContent() {
                 setShowSuggestions(true);
               }}
               onFocus={() => setShowSuggestions(true)}
-              className="w-56 bg-transparent text-sm text-slate-800 placeholder:text-slate-400 focus:outline-none"
+              className="w-full bg-transparent text-sm text-slate-800 placeholder:text-slate-400 focus:outline-none md:w-56"
             />
             {searchQuery && (
               <button
@@ -514,14 +986,14 @@ function FamilyTreeContent() {
           </div>
 
           {showSuggestions && searchQuery.trim() !== '' && (
-            <div className="absolute top-12 left-0 w-72 overflow-hidden rounded-xl border border-slate-200 bg-white shadow-lg">
+            <div className="absolute top-12 left-0 w-full overflow-hidden rounded-xl border border-slate-200 bg-white shadow-lg md:w-72">
               {searchResults.length > 0 ? (
-                <ul className="max-h-64 overflow-y-auto py-1">
+                <ul className="max-h-56 overflow-y-auto py-1">
                   {searchResults.map((node) => (
                     <li key={node.id}>
                       <button
                         onClick={() => focusOnNode(node)}
-                        className="flex w-full items-center justify-between px-3 py-2 text-left text-sm hover:bg-blue-50"
+                        className="flex w-full items-center justify-between px-3 py-2.5 text-left text-sm hover:bg-blue-50"
                       >
                         <div>
                           <div className="font-semibold text-slate-800">{node.data.fullName}</div>
@@ -569,6 +1041,30 @@ function FamilyTreeContent() {
           )}
           <span>{exporting ? 'Đang xuất...' : 'Xuất ảnh PNG'}</span>
         </button>
+
+        {/* Nút bật/tắt chế độ Admin */}
+        {isAdmin ? (
+          <button
+            onClick={handleAdminLogout}
+            className="flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 px-3.5 py-2.5 text-sm font-medium text-emerald-800 shadow-sm hover:bg-emerald-100"
+            title="Bấm để khóa chế độ chỉnh sửa"
+          >
+            <Unlock size={16} />
+            <span>Admin (Khóa lại)</span>
+          </button>
+        ) : (
+          <button
+            onClick={() => {
+              setLoginError('');
+              setPasswordInput('');
+              setShowLoginModal(true);
+            }}
+            className="flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white/95 px-3.5 py-2.5 text-sm font-medium text-slate-700 shadow-sm hover:bg-slate-100"
+          >
+            <Lock size={16} />
+            <span>Quản trị</span>
+          </button>
+        )}
       </div>
 
       {loading && (
@@ -644,6 +1140,148 @@ function FamilyTreeContent() {
         </div>
       )}
 
+      {/* Modal tra cứu quan hệ & cách xưng hô giữa 2 thành viên */}
+      {showKinshipModal && (
+        <div className="fixed inset-0 z-40 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-xs">
+          <div className="w-full max-w-md rounded-2xl bg-white p-6 shadow-2xl">
+            <div className="flex items-center justify-between">
+              <div>
+                <h2 className="text-lg font-bold text-slate-800">Tra cứu cách xưng hô</h2>
+                <p className="text-xs text-slate-500">
+                  Chọn 2 thành viên để tính vai vế theo tổ tiên chung gần nhất
+                </p>
+              </div>
+              <button
+                onClick={() => setShowKinshipModal(false)}
+                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+              >
+                <X size={20} />
+              </button>
+            </div>
+
+            <div className="mt-4 space-y-3">
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-600">
+                  Người thứ nhất (A)
+                </label>
+                <select
+                  value={personAId}
+                  onChange={(e) => setPersonAId(e.target.value)}
+                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm text-slate-800 focus:border-blue-500 focus:outline-none"
+                >
+                  <option value="">-- Chọn thành viên A --</option>
+                  {kinshipPeople.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-600">
+                  Người thứ hai (B)
+                </label>
+                <select
+                  value={personBId}
+                  onChange={(e) => setPersonBId(e.target.value)}
+                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm text-slate-800 focus:border-blue-500 focus:outline-none"
+                >
+                  <option value="">-- Chọn thành viên B --</option>
+                  {nodes.map((n) => (
+                    <option key={n.id} value={n.id}>
+                      {n.data.fullName} (Đời {n.data.generation})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            {/* Hiển thị kết quả xưng hô 2 chiều */}
+            {personAId && personBId && (
+              <div className="mt-5 rounded-xl border border-blue-100 bg-blue-50/70 p-4 text-sm">
+                {personAId === personBId ? (
+                  <p className="text-center text-slate-600">Vui lòng chọn 2 người khác nhau.</p>
+                ) : kinshipResult ? (
+                  <div className="space-y-2">
+                    <p className="text-center text-xs font-semibold tracking-wide text-blue-700 uppercase">
+                      {kinshipResult.summary}
+                    </p>
+                    <p className="text-center text-xs text-slate-500">
+                      Tổ tiên chung gần nhất: <strong>{kinshipResult.ancestorName}</strong>
+                    </p>
+                    <div className="mt-2 grid grid-cols-2 gap-2 pt-2">
+                      <div className="rounded-lg bg-white p-2.5 text-center shadow-xs">
+                        <p className="text-[11px] text-slate-500">A gọi B là</p>
+                        <p className="mt-0.5 font-bold text-slate-800">{kinshipResult.aCallsB}</p>
+                      </div>
+                      <div className="rounded-lg bg-white p-2.5 text-center shadow-xs">
+                        <p className="text-[11px] text-slate-500">B gọi A là</p>
+                        <p className="mt-0.5 font-bold text-slate-800">{kinshipResult.bCallsA}</p>
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <p className="text-center text-slate-600">
+                    Chưa tìm thấy mối liên kết tổ tiên chung giữa 2 thành viên này.
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Modal đăng nhập Admin */}
+      {showLoginModal && (
+        <div className="fixed inset-0 z-40 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-xs">
+          <form
+            onSubmit={handleAdminLogin}
+            className="w-full max-w-sm rounded-2xl bg-white p-6 shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
+              <h2 className="text-lg font-bold text-slate-800">Mở khóa Quản trị</h2>
+              <button
+                type="button"
+                onClick={() => setShowLoginModal(false)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+              >
+                <X size={20} />
+              </button>
+            </div>
+            <p className="mt-1 text-xs text-slate-500">
+              Nhập mật khẩu Admin để hiện các nút Thêm con, Sửa và Xóa thành viên.
+            </p>
+            <input
+              type="password"
+              placeholder="Nhập mật khẩu Admin..."
+              autoFocus
+              value={passwordInput}
+              onChange={(e) => setPasswordInput(e.target.value)}
+              className="mt-4 w-full rounded-xl border border-slate-300 px-3.5 py-2 text-sm text-slate-800 focus:border-blue-500 focus:outline-none"
+            />
+            {loginError && (
+              <p className="mt-2 text-xs font-medium text-red-600">{loginError}</p>
+            )}
+            <div className="mt-4 flex gap-2">
+              <button
+                type="button"
+                onClick={() => setShowLoginModal(false)}
+                className="w-1/3 rounded-xl border border-slate-300 py-2 text-sm text-slate-600 hover:bg-slate-50"
+              >
+                Hủy
+              </button>
+              <button
+                type="submit"
+                className="w-2/3 rounded-xl bg-slate-800 py-2 text-sm font-medium text-white hover:bg-slate-900"
+              >
+                Mở khóa
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
       <ReactFlow
         nodes={nodes}
         edges={edges}
@@ -655,13 +1293,16 @@ function FamilyTreeContent() {
         fitView
       >
         <Background color="#cbd5e1" gap={20} />
-        <Controls />
-        <MiniMap nodeColor={(n) => (n.data?.gender === 'male' ? '#3b82f6' : '#f472b6')} />
+        <Controls className="!bottom-4 !left-3 md:!bottom-4 md:!left-4" />
+        <MiniMap
+          className="hidden sm:block"
+          nodeColor={(n) => (n.data?.gender === 'male' ? '#3b82f6' : '#f472b6')}
+        />
       </ReactFlow>
 
       {/* Bảng chi tiết / Thêm con / Chỉnh sửa bên phải */}
       {selectedNode && (
-        <div className="absolute top-4 right-4 z-20 max-h-[calc(100vh-2rem)] w-80 overflow-y-auto rounded-2xl border border-slate-200 bg-white p-5 shadow-xl">
+        <div className="fixed inset-x-0 bottom-0 z-30 max-h-[68vh] w-full overflow-y-auto rounded-t-3xl border-t border-slate-200 bg-white p-5 shadow-2xl md:absolute md:inset-x-auto md:top-4 md:right-4 md:bottom-auto md:z-20 md:max-h-[calc(100vh-2rem)] md:w-80 md:rounded-2xl md:border">
           <div className="flex items-start justify-between">
             <div>
               <span className="inline-block rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-600">
@@ -727,31 +1368,51 @@ function FamilyTreeContent() {
                     )}
                   </div>
                 )}
+
+                {selectedNode.data.customFields && selectedNode.data.customFields.length > 0 && (
+                      <div className="mt-3 space-y-1.5 border-t border-slate-100 pt-3 text-xs">
+                        <p className="font-semibold text-slate-700">Thông tin thêm</p>
+                        {selectedNode.data.customFields.map((field, idx) => (
+                          <div key={idx} className="flex justify-between gap-2 text-slate-600">
+                            <span className="font-medium text-slate-500">{field.label}:</span>
+                            <span className="text-right text-slate-800">{field.value}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
               </div>
 
               <div className="mt-5 flex gap-2">
-                <button
-                  disabled={saving}
-                  onClick={() => setMode('add')}
-                  className="flex flex-1 items-center justify-center gap-1 rounded-lg bg-blue-600 px-2.5 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50"
-                >
-                  <Plus size={15} /> Thêm con
-                </button>
-                <button
-                  disabled={saving}
-                  onClick={openEditMode}
-                  className="flex items-center justify-center gap-1 rounded-lg border border-slate-300 px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-                >
-                  <Pencil size={14} /> Sửa
-                </button>
-                <button
-                  disabled={saving}
-                  onClick={handleDeleteNode}
-                  className="flex items-center justify-center rounded-lg border border-red-200 px-2.5 py-2 text-sm text-red-600 hover:bg-red-50 disabled:opacity-50"
-                  title="Xóa thành viên"
-                >
-                  <Trash2 size={15} />
-                </button>
+                {isAdmin ? (
+                <div className="mt-5 flex gap-2">
+                  <button
+                    disabled={saving}
+                    onClick={() => setMode('add')}
+                    className="flex flex-1 items-center justify-center gap-1 rounded-lg bg-blue-600 px-2.5 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+                  >
+                    <Plus size={15} /> Thêm con
+                  </button>
+                  <button
+                    disabled={saving}
+                    onClick={openEditMode}
+                    className="flex items-center justify-center gap-1 rounded-lg border border-slate-300 px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                  >
+                    <Pencil size={14} /> Sửa
+                  </button>
+                  <button
+                    disabled={saving}
+                    onClick={handleDeleteNode}
+                    className="flex items-center justify-center rounded-lg border border-red-200 px-2.5 py-2 text-sm text-red-600 hover:bg-red-50 disabled:opacity-50"
+                    title="Xóa thành viên"
+                  >
+                    <Trash2 size={15} />
+                  </button>
+                </div>
+              ) : (
+                <p className="mt-5 border-t border-slate-100 pt-3 text-center text-xs text-slate-400">
+                  Chế độ chỉ xem • Bấm &quot;Quản trị&quot; để chỉnh sửa
+                </p>
+              )}
               </div>
             </>
           )}
@@ -906,6 +1567,63 @@ function FamilyTreeContent() {
                 onChange={(e) => setEditForm({ ...editForm, spouseLunarDeath: e.target.value })}
                 className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm text-slate-800 focus:border-rose-400 focus:outline-none"
               />
+              <div className="pt-2">
+                <div className="flex items-center justify-between">
+                  <p className="text-xs font-semibold text-slate-700">Thông tin tùy chỉnh</p>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setEditForm({
+                        ...editForm,
+                        customFields: [...editForm.customFields, { label: '', value: '' }],
+                      })
+                    }
+                    className="text-xs font-medium text-blue-600 hover:underline"
+                  >
+                    + Thêm mục mới
+                  </button>
+                </div>
+
+                <div className="mt-2 space-y-2">
+                  {editForm.customFields.map((field, idx) => (
+                    <div key={idx} className="flex items-center gap-1.5">
+                      <input
+                        type="text"
+                        placeholder="Tên mục (VD: Nghề nghiệp)"
+                        value={field.label}
+                        onChange={(e) => {
+                          const next = [...editForm.customFields];
+                          next[idx] = { ...next[idx], label: e.target.value };
+                          setEditForm({ ...editForm, customFields: next });
+                        }}
+                        className="w-2/5 rounded-lg border border-slate-300 px-2 py-1 text-xs text-slate-800 focus:border-blue-500 focus:outline-none"
+                      />
+                      <input
+                        type="text"
+                        placeholder="Nội dung"
+                        value={field.value}
+                        onChange={(e) => {
+                          const next = [...editForm.customFields];
+                          next[idx] = { ...next[idx], value: e.target.value };
+                          setEditForm({ ...editForm, customFields: next });
+                        }}
+                        className="w-1/2 rounded-lg border border-slate-300 px-2 py-1 text-xs text-slate-800 focus:border-blue-500 focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next = editForm.customFields.filter((_, i) => i !== idx);
+                          setEditForm({ ...editForm, customFields: next });
+                        }}
+                        className="rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-600"
+                        title="Xóa mục này"
+                      >
+                        <X size={14} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
 
               <div className="flex gap-2 pt-2">
                 <button
