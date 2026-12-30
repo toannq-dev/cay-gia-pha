@@ -1018,53 +1018,6 @@ function FamilyTreeContent() {
             </div>
           )}
         </div>
-
-        {/* Nút mở danh sách ngày giỗ âm lịch */}
-        <button
-          onClick={() => setShowMemorialModal(true)}
-          className="flex items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-sm font-medium text-amber-800 shadow-sm hover:bg-amber-100"
-        >
-          <ScrollText size={16} />
-          <span>Ngày giỗ ({memorialList.length})</span>
-        </button>
-
-        {/* Nút xuất ảnh PNG */}
-        <button
-          onClick={handleExportPng}
-          disabled={exporting || nodes.length === 0}
-          className="flex items-center gap-1.5 rounded-xl bg-slate-800 px-3.5 py-2.5 text-sm font-medium text-white shadow-sm hover:bg-slate-900 disabled:opacity-50"
-        >
-          {exporting ? (
-            <Loader2 size={16} className="animate-spin" />
-          ) : (
-            <Download size={16} />
-          )}
-          <span>{exporting ? 'Đang xuất...' : 'Xuất ảnh PNG'}</span>
-        </button>
-
-        {/* Nút bật/tắt chế độ Admin */}
-        {isAdmin ? (
-          <button
-            onClick={handleAdminLogout}
-            className="flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 px-3.5 py-2.5 text-sm font-medium text-emerald-800 shadow-sm hover:bg-emerald-100"
-            title="Bấm để khóa chế độ chỉnh sửa"
-          >
-            <Unlock size={16} />
-            <span>Admin (Khóa lại)</span>
-          </button>
-        ) : (
-          <button
-            onClick={() => {
-              setLoginError('');
-              setPasswordInput('');
-              setShowLoginModal(true);
-            }}
-            className="flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white/95 px-3.5 py-2.5 text-sm font-medium text-slate-700 shadow-sm hover:bg-slate-100"
-          >
-            <Lock size={16} />
-            <span>Quản trị</span>
-          </button>
-        )}
       </div>
 
       {loading && (
