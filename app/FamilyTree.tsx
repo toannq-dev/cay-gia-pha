@@ -490,12 +490,15 @@ function getExtendedKinship(
   // Trường hợp 1: Hai vợ chồng của cùng 1 thẻ thành viên
   if (personA.node.id === personB.node.id && personA.isSpouse !== personB.isSpouse) {
     return {
+      ancestorId: personA.node.id,       // <-- Thêm dòng này
       ancestorName: personA.node.data.fullName,
       distA: 0,
       distB: 0,
       aCallsB: personB.gender === 'male' ? 'Chồng / Anh' : 'Vợ / Em',
       bCallsA: personA.gender === 'male' ? 'Chồng / Anh' : 'Vợ / Em',
       summary: 'Quan hệ Vợ - Chồng',
+      pathNodeIds: [personA.node.id],    // <-- Thêm dòng này
+      pathEdgeIds: [],                   // <-- Thêm dòng này
     };
   }
 
